@@ -1,0 +1,12 @@
+# PyTorch with CUDA: install it first, see https://pytorch.org (e.g. --index-url https://download.pytorch.org/whl/cu124)
+torch
+faster-whisper
+transformers
+sentencepiece
+safetensors
+numpy
+comtypes
+pycaw
+psutil
+sounddevice
+# also needed on PATH: ffmpeg and yt-dlp (e.g. `winget install yt-dlp.yt-dlp Gyan.FFmpeg`)

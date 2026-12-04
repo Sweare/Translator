@@ -1,0 +1,15 @@
+# big / generated / personal files
+models/
+output/
+transcripts/
+translator.log
+*.mp4
+*.m4a
+*.webm
+*.srt
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
