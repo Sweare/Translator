@@ -11,7 +11,9 @@ import argparse
 import datetime
 import os
 import queue
+import re
 import sys
+from collections import Counter, deque
 import threading
 import time
 import tkinter as tk
@@ -39,15 +41,33 @@ SPOKEN_LANGS = [("Auto-detect", None), ("Chinese", "zh"), ("Japanese", "ja"), ("
 KNOWN_APPS = {"brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe",
               "discord.exe", "spotify.exe", "vlc.exe", "zoom.exe", "ms-teams.exe", "teams.exe"}
 
-# Things Whisper likes to "hear" in music/silence
-HALLUCINATIONS = {"you", "thank you.", "thank you", "thanks for watching!", "thanks for watching.",
-                  "thank you for watching.", "thank you for watching!", "bye.", "bye!",
-                  "please subscribe.", "subtitles by the amara.org community",
-                  "字幕由amara.org社区提供", "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
-                  "ご視聴ありがとうございました", "시청해주셔서 감사합니다."}
-# Fake "subtitle credits" Whisper invents over music (learned from YouTube captions)
-HALLUCINATION_PARTS = ("字幕志愿者", "字幕由", "字幕提供", "明镜与点点", "优优独播剧场", "yoyo television",
-                       "amara.org", "請不吝點贊", "请不吝点赞", "訂閱", "订阅", "字幕组")
+# Whisper learned YouTube outros/credits from its training data and "hears" them in music
+# or silence. A line is dropped if its original OR its translation contains one of these.
+HALLUCINATION_PARTS = (
+    # English (also catches translations of the phrases below)
+    "thank you for watching", "thanks for watching", "thank you for listening", "subscribe",
+    "register for the channel", "register your channel", "register to the channel",
+    "see you in the next video", "see you next time", "next time i'll let you know",
+    "like and share", "amara.org", "subtitles by", "captions by", "yoyo television",
+    # Japanese
+    "ご視聴", "チャンネル登録", "次回もお楽しみに", "高評価",
+    # Korean
+    "구독", "시청해", "좋아요", "다음 영상",
+    # Chinese
+    "字幕", "订阅", "訂閱", "点赞", "點贊", "明镜与点点", "优优独播", "感谢观看", "謝謝觀看", "谢谢观看",
+    # European languages
+    "untertitel", "sous-titres", "sottotitoli", "napisy", "feliratozta",
+)
+# Whole-line junk (compared after removing punctuation)
+HALLUCINATION_LINES = {"you", "thank you", "thanks", "bye", "byh", "by h", "the end", "ending",
+                       "the ending is", "music", "applause", "laughter", "ok", "okay"}
+
+
+def is_hallucination(text):
+    low = text.lower().strip()
+    bare = re.sub(r"[^\w\s]", "", low).strip()
+    return (len(bare) < 2 or bare in HALLUCINATION_LINES
+            or any(h in low for h in HALLUCINATION_PARTS))
 
 MAX_CHUNK = 5.0    # seconds: never wait longer than this before translating
 MIN_CHUNK = 1.5     # seconds: don't translate tiny fragments
@@ -145,6 +165,7 @@ class Engine:
         self.settings = {"target": "en", "spoken": None, "original": False}
         self.level = 0.0
         self.active = False
+        self.reset()
         threading.Thread(target=self._load, daemon=True).start()
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -201,23 +222,41 @@ class Engine:
                 seg, buf = buf, np.zeros(0, np.float32)
                 self._process(seg)
 
-    def _whisper(self, audio, task):
+    def reset(self):
+        """Forget recent languages/lines (called when listening starts)."""
+        self.lang_hist = deque(maxlen=6)
+        self.recent = deque(maxlen=3)
+
+    def _whisper(self, audio, task, language):
         segs, info = self.model.transcribe(
-            audio, language=self.settings["spoken"], task=task, beam_size=5,
+            audio, language=language, task=task, beam_size=5,
             condition_on_previous_text=False, vad_filter=False)
-        # (faster-whisper already drops segments that are likely silence/noise)
-        text = " ".join(s.text.strip() for s in segs).strip()
-        return text, info.language
+        keep = []
+        for s in segs:
+            # Whisper is very unsure, or it's repetitive garbage. (Don't filter on no_speech_prob:
+            # sung lyrics score high there too, while invented outros often look "confident".)
+            if s.avg_logprob < -1.0 or s.compression_ratio > 2.4:
+                continue
+            keep.append(s.text.strip())
+        return " ".join(keep).strip(), info.language, info.language_probability
 
     def _process(self, audio):
         if rms(audio) < 0.004:          # silence
             return
         target = self.settings["target"]
+        spoken = self.settings["spoken"]
         try:
             # 1) write down what was said (more reliable than Whisper's own translate mode)
-            original, lang = self._whisper(audio, "transcribe")
-            low = original.lower().strip()
-            if not original or low in HALLUCINATIONS or any(h in low for h in HALLUCINATION_PARTS):
+            original, lang, prob = self._whisper(audio, "transcribe", spoken)
+            if spoken is None:
+                if prob >= 0.7:
+                    self.lang_hist.append(lang)
+                elif self.lang_hist:
+                    # unsure about the language (common over music): use the recent main language
+                    main = Counter(self.lang_hist).most_common(1)[0][0]
+                    if main != lang:
+                        original, lang, _ = self._whisper(audio, "transcribe", main)
+            if not original or is_hallucination(original):
                 return
             # 2) translate it (offline NLLB model on the GPU)
             text = original
@@ -225,10 +264,12 @@ class Engine:
                 if self.mt.supports(lang) and self.mt.supports(target):
                     text = self.mt.translate([original], lang, target)[0] or original
                 elif target == "en":      # rare language NLLB map doesn't cover
-                    text = self._whisper(audio, "translate")[0] or original
-            if not self.settings["original"] or text == original:
-                original = ""
-            self.out_q.put(("line", (text, original, lang)))
+                    text = self._whisper(audio, "translate", lang)[0] or original
+            key = re.sub(r"[^\w]", "", text.lower())
+            if is_hallucination(text) or key in self.recent:
+                return
+            self.recent.append(key)
+            self.out_q.put(("line", (text, "" if text == original else original, lang)))
         except Exception as e:
             self.out_q.put(("status", f"Error: {e}"))
 
@@ -352,6 +393,7 @@ class App:
         Path("transcripts").mkdir(exist_ok=True)
         self.log = open(Path("transcripts") / f"live_{datetime.datetime.now():%Y-%m-%d_%H%M%S}.txt",
                         "w", encoding="utf-8")
+        self.engine.reset()
         self.engine.active = True
         self.start_btn.configure(text="■ Stop", bg="#e0565b")
         self.set_status(f"Listening: {label.split('  (')[0]}")
@@ -375,7 +417,7 @@ class App:
         t.configure(state="normal")
         t.tag_remove("new", "1.0", "end")
         t.tag_add("old", "1.0", "end")
-        if original:
+        if original and self.orig_var.get():
             t.insert("end", original + "\n", "orig")
         t.insert("end", text + "\n", "new")
         if int(t.index("end").split(".")[0]) > 300:      # keep it light
